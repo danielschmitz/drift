@@ -207,6 +207,34 @@
       color: var(--lime);
     }
 
+    .timescale-group {
+      display: inline-flex;
+      background: var(--panel);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      border-radius: 8px;
+      overflow: hidden;
+      backdrop-filter: blur(8px);
+    }
+
+    .ts-btn {
+      background: transparent;
+      color: var(--muted);
+      border: none;
+      border-right: 1px solid rgba(255, 255, 255, 0.1);
+      padding: 6px 9px;
+      font-size: 11px;
+      font-weight: 700;
+      cursor: pointer;
+      transition: background 0.15s, color 0.15s;
+    }
+
+    .ts-btn:last-child { border-right: none; }
+    .ts-btn:hover { color: #eef2f6; background: rgba(255, 255, 255, 0.06); }
+    .ts-btn.active {
+      background: rgba(196, 232, 50, 0.2);
+      color: var(--lime);
+    }
+
     /* Signature Centerpiece Telemetry Widget (Matching Reference Screenshot) */
     .telemetry-anchor {
       position: fixed;
@@ -755,6 +783,11 @@
         </div>
         <div class="btn-row">
           <button id="btn-auto" class="hud-btn" title="Alternar Piloto Automático de Drift (P / Start)">Modo: Manual</button>
+          <div id="timescale-group" class="timescale-group" title="Escala de aceleração do tempo no Modo Automático (T)">
+            <button class="ts-btn" data-scale="1">1x</button>
+            <button class="ts-btn" data-scale="5">5x</button>
+            <button class="ts-btn active" data-scale="10">10x</button>
+          </div>
           <button id="btn-cam" class="hud-btn" title="Alternar câmera (C / RB)">Câmera 3/4</button>
           <button id="btn-sound" class="hud-btn" title="Som do motor e pneus (M)">Som: OFF</button>
           <button id="btn-reset" class="hud-btn" title="Reposicionar carro na pista (R / Y)">Resetar (Y)</button>
@@ -860,7 +893,7 @@
         </div>
 
         <div class="controls-hint-compact">
-          <strong>Teclas:</strong> <span class="key-tag">P</span> Modo Auto &nbsp; <span class="key-tag">W/A/S/D</span> Dirigir &nbsp; <span class="key-tag">Espaço</span> Mão &nbsp; <span class="key-tag">R</span> Reset
+          <strong>Teclas:</strong> <span class="key-tag">P</span> Modo Auto &nbsp; <span class="key-tag">T</span> 1x/5x/10x &nbsp; <span class="key-tag">W/A/S/D</span> Dirigir &nbsp; <span class="key-tag">Espaço</span> Mão &nbsp; <span class="key-tag">R</span> Reset
         </div>
       </div>
 
@@ -1085,7 +1118,7 @@
       // i=(1,0,0), j=(0,1,0): i x j = k = (0,0,1)! Yes! (+X) x (+Y) = (+Z) = Right!
       const right = new THREE.Vector3(-tan.z, 0, tan.x).normalize();
 
-      // Signed curvature estimate (smoothed over +/-6 samples)
+      // Signed curvature estimate (smoothed over +/-6 samples) + ideal apex/tangent offset
       const tPrev = (i - 6 + TRACK_SAMPLES) % TRACK_SAMPLES / TRACK_SAMPLES;
       const tNext = (i + 6) % TRACK_SAMPLES / TRACK_SAMPLES;
       const tanPrev = trackCurve.getTangentAt(tPrev);
@@ -1093,8 +1126,11 @@
       const dTan = new THREE.Vector3().subVectors(tanNext, tanPrev);
       // Positive curvature = curving right (+right), negative = curving left
       const signedCurv = dTan.dot(right) * 6;
+      const idealLat = Math.abs(signedCurv) > 0.22
+        ? Math.sign(signedCurv) * Math.max(4.2, Math.min(7.6, Math.abs(signedCurv) * 9.5))
+        : 0;
 
-      trackPoints.push({ p, tan, right, signedCurv });
+      trackPoints.push({ p, tan, right, signedCurv, idealLat });
     }
 
     function buildTrackMeshes() {
@@ -1152,6 +1188,27 @@
 
       group.add(makeLineRibbon(leftEdgePts, 0.22, 0xedf1f5));
       group.add(makeLineRibbon(rightEdgePts, 0.22, 0xedf1f5));
+
+      // 2B. Subtle Ideal Tangent / Apex Drift Line (dashed amber-lime guide)
+      const apexLinePts = [];
+      for (let i = 0; i < TRACK_SAMPLES; i += 2) {
+        const s0 = trackPoints[i];
+        const s1 = trackPoints[(i + 1) % TRACK_SAMPLES];
+        if (Math.abs(s0.idealLat) > 0.5 || Math.abs(s1.idealLat) > 0.5) {
+          const p0 = s0.p.clone().addScaledVector(s0.right, s0.idealLat);
+          const p1 = s1.p.clone().addScaledVector(s1.right, s1.idealLat);
+          apexLinePts.push(p0.x, 0.019, p0.z, p1.x, 0.019, p1.z);
+        }
+      }
+      if (apexLinePts.length > 0) {
+        const apGeo = new THREE.BufferGeometry();
+        apGeo.setAttribute("position", new THREE.Float32BufferAttribute(apexLinePts, 3));
+        group.add(new THREE.LineSegments(apGeo, new THREE.LineBasicMaterial({
+          color: 0xf5a623,
+          transparent: true,
+          opacity: 0.26
+        })));
+      }
 
       // 3. Red & White Alternating Apex Kerbs ("Zebras") on curves
       const kerbRedPos = [];
@@ -1669,6 +1726,7 @@
       if (e.code === "KeyC") cycleCamera();
       if (e.code === "KeyM") toggleSound();
       if (e.code === "KeyP") toggleAutoMode();
+      if (e.code === "KeyT") toggleTimeScale();
       if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Space"].includes(e.code)) {
         e.preventDefault();
       }
@@ -1683,6 +1741,7 @@
     let kbThrottleSmooth = 0;
     let rumbleEnabled = true;
     let autoMode = false;
+    let autoTimeScale = 10;
 
     const tuning = {
       assist: true,
@@ -1833,7 +1892,11 @@
       prevRR = null;
       if (aiLearner) {
         aiLearner.curSec = Math.floor(car.trackIdx / SECTOR_LEN) % SECTOR_COUNT;
-        aiLearner.ep = { driftPts: 0, sumSpeed: 0, sumSlip: 0, sumThr: 0, samples: 0, wallHits: 0, spinOuts: 0, maxLat: 0 };
+        aiLearner.ep = {
+          driftPts: 0, sumSpeed: 0, sumSlip: 0, sumThr: 0,
+          sumApexErr: 0, sumWideErr: 0, driftSamples: 0,
+          samples: 0, wallHits: 0, spinOuts: 0, reverses: 0, maxLat: 0
+        };
       }
     }
     resetCar();
@@ -1845,10 +1908,10 @@
       lr: 1.38,
       wheelbase: 2.66,
       cgHeight: 0.52,
-      maxSteer: 0.72,       // ~41 deg drift lock
-      maxEngineForce: 7800,
+      maxSteer: 0.80,       // ~46 deg aggressive drift lock
+      maxEngineForce: 8900,
       maxBrakeForce: 9600,
-      maxSpeed: 42.0        // ~151 km/h top speed tuned for this circuit
+      maxSpeed: 45.0        // ~162 km/h top speed
     };
 
     function stepPhysics(dt, input) {
@@ -1876,16 +1939,16 @@
 
       // Gentle drift-assist countersteer blend in "Treino Assistido" mode
       if (tuning.assist && speed > 5 && vForward > 1) {
-        const assistSteer = Math.max(-0.42, Math.min(0.42, -slipRad * 0.42));
-        targetSteer = targetSteer * 0.86 + assistSteer * 0.34;
+        const assistSteer = Math.max(-0.45, Math.min(0.45, -slipRad * 0.42));
+        targetSteer = targetSteer * 0.88 + assistSteer * 0.30;
         targetSteer = Math.max(-PHYS.maxSteer, Math.min(PHYS.maxSteer, targetSteer));
       }
 
-      const steerRate = 9.5;
+      const steerRate = 11.0;
       car.steerAngle += (targetSteer - car.steerAngle) * Math.min(1, dt * steerRate);
 
       // Longitudinal drive / braking forces
-      const speedFactor = Math.max(0.18, 1 - (Math.max(0, vForward) / PHYS.maxSpeed) * 0.72);
+      const speedFactor = Math.max(0.20, 1 - (Math.max(0, vForward) / PHYS.maxSpeed) * 0.68);
       const engineForce = input.throttle * PHYS.maxEngineForce * tuning.powerMult * speedFactor;
 
       let brakeForce = 0;
@@ -1893,17 +1956,17 @@
         if (vForward > 1.2) {
           brakeForce = -input.brake * PHYS.maxBrakeForce;
         } else {
-          // Reverse gear
-          brakeForce = -input.brake * 3600;
+          // Reverse gear (responsive backing off barriers)
+          brakeForce = -input.brake * 5200;
         }
       }
 
-      // Rear wheelspin budget: excess throttle builds wheelspin, easing off restores grip!
+      // Rear wheelspin budget: aggressive throttle kick, easing off restores grip quickly!
       const targetWheelspin = input.handbrake
-        ? 0.95
-        : Math.max(0, Math.min(1, (input.throttle * tuning.powerMult - 0.32) * 1.15 + Math.abs(slipRad) * 0.25 * input.throttle));
+        ? 0.96
+        : Math.max(0, Math.min(1, (input.throttle * tuning.powerMult - 0.24) * 1.32 + Math.abs(slipRad) * 0.32 * input.throttle));
 
-      const spinDecayRate = targetWheelspin > car.rearWheelspin ? 6.5 : 4.8;
+      const spinDecayRate = targetWheelspin > car.rearWheelspin ? 7.2 : 5.5;
       car.rearWheelspin += (targetWheelspin - car.rearWheelspin) * Math.min(1, dt * spinDecayRate);
 
       // Weight transfer (approx from net longitudinal force)
@@ -1921,9 +1984,9 @@
 
       // Simplified Magic Formula Lateral Tire Grip
       const grip = tuning.gripMult;
-      const muFront = 1.24 * grip;
+      const muFront = 1.26 * grip;
       // Rear grip drops with handbrake AND with throttle-induced wheelspin!
-      const muRear = Math.max(0.22, (1.16 - car.rearWheelspin * 0.56 - (input.handbrake ? 0.72 : 0)) * grip);
+      const muRear = Math.max(0.18, (1.14 - car.rearWheelspin * 0.64 - (input.handbrake ? 0.74 : 0)) * grip);
 
       // Pacejka-like saturation curve
       const C = 1.35;
@@ -1949,11 +2012,11 @@
 
       let yawTorque = PHYS.lf * (FyFront * Math.cos(car.steerAngle)) - PHYS.lr * FyRear;
 
-      // Helpful yaw damping in Assist mode to make holding sustained 25-35° drifts intuitive
+      // Snappier yaw response in Assist mode for deeper, more aggressive drift angles
       if (tuning.assist) {
-        yawTorque -= car.omega * 920;
+        yawTorque -= car.omega * 580;
       } else {
-        yawTorque -= car.omega * 320;
+        yawTorque -= car.omega * 280;
       }
 
       // Integrate velocities
@@ -2057,7 +2120,9 @@
 
       let msg = null;
 
-      if (car.hitWall) {
+      if (input.reversing) {
+        msg = { lead: "Dando ré:", body: "afastando da barreira e alinhando o carro na pista", cls: "warn" };
+      } else if (car.hitWall) {
         msg = { lead: "Barreira!", body: "entre mais cedo na curva ou alivie o acelerador antes", cls: "danger" };
       } else if (absAngle > 58 && kmh > 20) {
         msg = { lead: "Menos acelerador:", body: "ângulo alto demais — solte o gás e contraesterce!", cls: "danger" };
@@ -2108,8 +2173,14 @@
     const AI_STORAGE_KEY = "driftlab_ai_memory_v1";
     const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
-    function makeDefaultSector() {
+    function makeDefaultSector(idx = 0) {
+      let sumC = 0;
+      const startI = idx * SECTOR_LEN;
+      for (let k = 0; k < SECTOR_LEN; k++) {
+        sumC += trackPoints[(startI + k) % TRACK_SAMPLES].signedCurv;
+      }
       return {
+        avgCurv: sumC / SECTOR_LEN,
         bestParams: { speedBias: 0, slipOffset: 0, thrGain: 1.0, apexOffset: 0 },
         trialParams: { speedBias: 0, slipOffset: 0, thrGain: 1.0, apexOffset: 0 },
         bestReward: -Infinity,
@@ -2120,13 +2191,17 @@
     }
 
     aiLearner = {
-      sectors: Array.from({ length: SECTOR_COUNT }, makeDefaultSector),
+      sectors: Array.from({ length: SECTOR_COUNT }, (_, i) => makeDefaultSector(i)),
       curSec: Math.floor(car.trackIdx / SECTOR_LEN) % SECTOR_COUNT,
       lapCount: 1,
       lapDriftPts: 0,
       bestLapDriftPts: 0,
       lastLesson: "Coletando telemetria dos 14 setores...",
-      ep: { driftPts: 0, sumSpeed: 0, sumSlip: 0, sumThr: 0, samples: 0, wallHits: 0, spinOuts: 0, maxLat: 0 }
+      ep: {
+        driftPts: 0, sumSpeed: 0, sumSlip: 0, sumThr: 0,
+        sumApexErr: 0, sumWideErr: 0, driftSamples: 0,
+        samples: 0, wallHits: 0, spinOuts: 0, reverses: 0, maxLat: 0
+      }
     };
 
     function saveAiMemory() {
@@ -2170,24 +2245,26 @@
     }
 
     function resetAiMemory() {
-      aiLearner.sectors = Array.from({ length: SECTOR_COUNT }, makeDefaultSector);
+      aiLearner.sectors = Array.from({ length: SECTOR_COUNT }, (_, i) => makeDefaultSector(i));
       aiLearner.lapCount = 1;
       aiLearner.lapDriftPts = 0;
       aiLearner.bestLapDriftPts = 0;
-      aiLearner.lastLesson = "Memória zerada — iniciando aprendizado da Volta 1";
+      aiLearner.lastLesson = "Memória zerada — buscando tangência perfeita da Volta 1";
       try { localStorage.removeItem(AI_STORAGE_KEY); } catch (_) {}
       renderLearningHUD();
     }
 
     function sampleNextTrial(s) {
       const b = s.bestParams;
-      const scale = Math.max(0.25, 1 / (1 + s.attempts * 0.22));
+      // Decay exploration noise steadily once a sector has multiple clean laps
+      const scale = Math.max(0.14, 1 / (1 + s.attempts * 0.36));
       const rnd = () => Math.random() * 2 - 1;
+      const spdNudge = b.speedBias > 1.5 ? 0 : 0.15;
       s.trialParams = {
-        speedBias: clamp(b.speedBias + (rnd() + 0.25) * 1.1 * scale, -3.0, 4.5),
-        slipOffset: clamp(b.slipOffset + (rnd() + 0.35) * 3.0 * scale, -3.0, 12.0),
-        thrGain: clamp(b.thrGain + (rnd() + 0.25) * 0.12 * scale, 0.85, 1.32),
-        apexOffset: clamp(b.apexOffset + rnd() * 0.6 * scale, -1.8, 1.8)
+        speedBias: clamp(b.speedBias + (rnd() + spdNudge) * 1.1 * scale, -3.5, 4.5),
+        slipOffset: clamp(b.slipOffset + (rnd() + 0.22) * 3.0 * scale, -4.0, 12.0),
+        thrGain: clamp(b.thrGain + (rnd() + 0.12) * 0.12 * scale, 0.80, 1.32),
+        apexOffset: clamp(b.apexOffset + (rnd() + 0.15) * 0.8 * scale, -1.8, 3.4)
       };
     }
 
@@ -2199,28 +2276,35 @@
       const avgSpd = ep.sumSpeed / ep.samples;
       const avgSlip = ep.sumSlip / ep.samples;
       const avgThr = ep.sumThr / ep.samples;
+      const avgApexErr = ep.sumApexErr / ep.samples;
+      const avgWideErr = ep.sumWideErr / ep.samples;
+      const driftRatio = ep.driftSamples / ep.samples;
+      const isCurve = Math.abs(s.avgCurv) > 0.22;
 
-      const reward =
-        ep.driftPts * 1.6 +
-        (avgSlip > 12 ? avgSlip * 25 : 0) +
-        avgSpd * 14 -
-        ep.wallHits * 900 -
-        ep.spinOuts * 550 -
-        Math.max(0, ep.maxLat - 8.4) * 150;
+      const apexScore = isCurve
+        ? Math.max(0, (5.5 - avgApexErr) * 150)
+        : Math.max(0, (4.0 - avgApexErr) * 50);
+      const driftScore = ep.driftPts * 1.6 + driftRatio * (isCurve ? 700 : 100);
+      const penalty =
+        ep.wallHits * 1100 +
+        ep.spinOuts * 650 +
+        ep.reverses * 900 +
+        Math.max(0, ep.maxLat - 9.2) * 180;
+      const reward = driftScore + apexScore + avgSpd * 10 - penalty;
 
       const secLabel = String(secIdx + 1).padStart(2, "0");
 
       if (!wasAuto) {
-        // Imitation learning: clean human runs with higher reward teach the AI!
+        // Imitation learning: clean human runs on the tangent teach the AI!
         if (ep.wallHits === 0 && ep.spinOuts === 0 && reward > s.bestReward && avgSlip > 10) {
           if (s.baselineReward === null) s.baselineReward = reward * 0.85;
           s.bestReward = reward;
-          s.bestParams.speedBias = clamp(s.bestParams.speedBias * 0.5 + (avgSpd - 18) * 0.25, -3.0, 4.5);
-          s.bestParams.slipOffset = clamp(s.bestParams.slipOffset * 0.5 + (avgSlip - 21) * 0.35, -3.0, 12.0);
-          s.bestParams.thrGain = clamp(s.bestParams.thrGain * 0.5 + (0.75 + avgThr * 0.55) * 0.5, 0.85, 1.32);
+          s.bestParams.speedBias = clamp(s.bestParams.speedBias * 0.5 + (avgSpd - 19) * 0.25, -3.5, 4.5);
+          s.bestParams.slipOffset = clamp(s.bestParams.slipOffset * 0.5 + (avgSlip - 23) * 0.35, -4.0, 12.0);
+          s.bestParams.thrGain = clamp(s.bestParams.thrGain * 0.5 + (0.78 + avgThr * 0.52) * 0.5, 0.80, 1.32);
           s.trialParams = { ...s.bestParams };
           s.status = "human";
-          aiLearner.lastLesson = `Setor ${secLabel}: IA aprendeu com sua pilotagem!`;
+          aiLearner.lastLesson = `Setor ${secLabel}: IA aprendeu sua tangência!`;
           saveAiMemory();
         }
         return;
@@ -2229,28 +2313,50 @@
       s.attempts++;
       if (s.baselineReward === null) s.baselineReward = reward;
 
-      if (ep.wallHits > 0 || ep.spinOuts > 0 || ep.maxLat > 9.6) {
-        s.bestParams.speedBias = clamp(s.bestParams.speedBias - 0.9, -3.0, 4.5);
-        s.bestParams.slipOffset = clamp(s.bestParams.slipOffset - 1.5, -3.0, 12.0);
-        s.bestParams.thrGain = clamp(s.bestParams.thrGain - 0.04, 0.85, 1.32);
-        if (Number.isFinite(s.bestReward)) s.bestReward -= 80;
+      if (ep.wallHits > 0 || ep.reverses > 0 || ep.maxLat > 9.6) {
+        if (avgWideErr > 0) {
+          // Ran wide into outer barrier -> slower entry + deeper apex target
+          s.bestParams.speedBias = clamp(s.bestParams.speedBias - 1.1, -3.5, 4.5);
+          s.bestParams.slipOffset = clamp(s.bestParams.slipOffset - 1.5, -4.0, 12.0);
+          s.bestParams.apexOffset = clamp(s.bestParams.apexOffset + 0.7, -1.8, 3.4);
+          aiLearner.lastLesson = `Setor ${secLabel} [Erro: abriu na barreira] → entrando mais fechado`;
+        } else {
+          // Clipped inside wall/kerb -> ease apex slightly outward
+          s.bestParams.apexOffset = clamp(s.bestParams.apexOffset - 0.8, -1.8, 3.4);
+          s.bestParams.speedBias = clamp(s.bestParams.speedBias - 0.6, -3.5, 4.5);
+          aiLearner.lastLesson = `Setor ${secLabel} [Erro: mordeu interno] → ajustando tangência`;
+        }
+        if (Number.isFinite(s.bestReward)) s.bestReward -= 100;
         s.status = "correcting";
-        aiLearner.lastLesson = `Setor ${secLabel}: corrigindo entrada (menos velocidade/ângulo)`;
+      } else if (ep.spinOuts > 0) {
+        s.bestParams.thrGain = clamp(s.bestParams.thrGain - 0.08, 0.80, 1.32);
+        s.bestParams.slipOffset = clamp(s.bestParams.slipOffset - 2.5, -4.0, 12.0);
+        s.status = "correcting";
+        aiLearner.lastLesson = `Setor ${secLabel} [Erro: rodou] → menos gás no meio da curva`;
       } else if (reward > s.bestReward) {
         const prev = Number.isFinite(s.bestReward) ? s.bestReward : reward;
         const pct = prev > 20 ? Math.round(((reward - prev) / Math.abs(prev)) * 100) : 0;
         s.bestParams = { ...s.trialParams };
         s.bestReward = reward;
         s.status = "improved";
-        aiLearner.lastLesson = pct > 0
-          ? `Setor ${secLabel}: novo recorde (+${pct}%) — ajuste salvo!`
-          : `Setor ${secLabel}: linha e drift registrados!`;
-      } else if (avgSlip < 18 && ep.maxLat < 7.2) {
-        s.bestParams.speedBias = clamp(s.bestParams.speedBias + 0.45, -3.0, 4.5);
-        s.bestParams.slipOffset = clamp(s.bestParams.slipOffset + 1.8, -3.0, 12.0);
-        s.bestParams.thrGain = clamp(s.bestParams.thrGain + 0.06, 0.85, 1.32);
+        if (isCurve && avgApexErr < 2.3 && driftRatio >= 0.45) {
+          aiLearner.lastLesson = `Setor ${secLabel}: drift perfeito na tangência (+${Math.max(1, pct)}%)!`;
+        } else {
+          aiLearner.lastLesson = pct > 0
+            ? `Setor ${secLabel}: evolução (+${pct}%) rumo à tangência`
+            : `Setor ${secLabel}: linha na tangência registrada!`;
+        }
+      } else if (isCurve && avgWideErr > 2.4) {
+        s.bestParams.apexOffset = clamp(s.bestParams.apexOffset + 0.65, -1.8, 3.4);
+        s.bestParams.speedBias = clamp(s.bestParams.speedBias - 0.4, -3.5, 4.5);
         s.status = "exploring";
-        aiLearner.lastLesson = `Setor ${secLabel}: testando mais ângulo e gás na curva`;
+        aiLearner.lastLesson = `Setor ${secLabel} [Erro: abriu linha] → fechando na tangência`;
+      } else if (isCurve && driftRatio < 0.40) {
+        s.bestParams.speedBias = clamp(s.bestParams.speedBias + 0.6, -3.5, 4.5);
+        s.bestParams.slipOffset = clamp(s.bestParams.slipOffset + 2.0, -4.0, 12.0);
+        s.bestParams.thrGain = clamp(s.bestParams.thrGain + 0.06, 0.80, 1.32);
+        s.status = "exploring";
+        aiLearner.lastLesson = `Setor ${secLabel} [Erro: pouco drift] → ataque mais agressivo`;
       } else {
         s.status = "exploring";
       }
@@ -2262,15 +2368,23 @@
     function recordTelemetrySample(dt, input, prevDriftPts, isAuto) {
       const gained = Math.max(0, car.driftPoints - prevDriftPts);
       const ep = aiLearner.ep;
+      const curSample = trackPoints[car.trackIdx];
+      const sLat = (car.x - curSample.p.x) * curSample.right.x + (car.z - curSample.p.z) * curSample.right.z;
+
       ep.driftPts += gained;
       aiLearner.lapDriftPts += gained;
       ep.sumSpeed += car.speed;
       ep.sumSlip += Math.abs(car.slipAngleDeg);
       ep.sumThr += input.throttle;
+      ep.sumApexErr += Math.abs(sLat - curSample.idealLat);
+      const curvSign = Math.sign(curSample.signedCurv) || 1;
+      ep.sumWideErr += Math.abs(curSample.idealLat) - sLat * curvSign;
+      if (car.isDrifting) ep.driftSamples++;
       ep.samples++;
       ep.maxLat = Math.max(ep.maxLat, car.distFromCenter);
       if (car.hitWall) ep.wallHits++;
-      if (Math.abs(car.slipAngleDeg) > 60) ep.spinOuts++;
+      if (Math.abs(car.slipAngleDeg) > 56) ep.spinOuts++;
+      if (input.reversing) ep.reverses++;
 
       const newSec = Math.floor(car.trackIdx / SECTOR_LEN) % SECTOR_COUNT;
       if (newSec !== aiLearner.curSec) {
@@ -2284,7 +2398,11 @@
           saveAiMemory();
         }
         aiLearner.curSec = newSec;
-        aiLearner.ep = { driftPts: 0, sumSpeed: 0, sumSlip: 0, sumThr: 0, samples: 0, wallHits: 0, spinOuts: 0, maxLat: 0 };
+        aiLearner.ep = {
+          driftPts: 0, sumSpeed: 0, sumSlip: 0, sumThr: 0,
+          sumApexErr: 0, sumWideErr: 0, driftSamples: 0,
+          samples: 0, wallHits: 0, spinOuts: 0, reverses: 0, maxLat: 0
+        };
       }
     }
 
@@ -2293,10 +2411,14 @@
     let aiBrakeSmooth = 0;
     let aiHbTimer = 0;
     let aiHbCooldown = 0;
+    let aiReverseTimer = 0;
+    let aiRevCooldown = 0;
+    let aiRevSteer = 0;
 
     function computeAutoInputs(dt, manualGamepad) {
       aiHbTimer = Math.max(0, aiHbTimer - dt);
       aiHbCooldown = Math.max(0, aiHbCooldown - dt);
+      aiRevCooldown = Math.max(0, aiRevCooldown - dt);
 
       const p = aiLearner.sectors[aiLearner.curSec].trialParams;
 
@@ -2307,6 +2429,36 @@
 
       const curSample = trackPoints[car.trackIdx];
       const latOffset = (car.x - curSample.p.x) * curSample.right.x + (car.z - curSample.p.z) * curSample.right.z;
+      const wallSide = Math.sign(latOffset) || 1;
+      const noseOut = (fwdX * curSample.right.x + fwdZ * curSample.right.z) * wallSide;
+
+      // Barrier detection -> trigger reverse maneuver (LT) and turn nose toward track center!
+      const nearBarrier = car.hitWall || (car.distFromCenter > 10.6 && car.speed < 7.0);
+      if (nearBarrier && aiReverseTimer <= 0 && aiRevCooldown <= 0 && noseOut > -0.25) {
+        aiReverseTimer = 1.45;
+        aiRevCooldown = 2.0;
+        aiRevSteer = wallSide; // While reversing, steering toward the barrier swings the nose away from it
+      }
+
+      if (aiReverseTimer > 0) {
+        aiReverseTimer -= dt;
+        const vF = car.vx * fwdX + car.vz * fwdZ;
+        if ((car.distFromCenter < 7.5 && noseOut < -0.15) || (car.hitWall && vF < -1.0)) {
+          aiReverseTimer = 0;
+        }
+        aiSteerSmooth += (aiRevSteer - aiSteerSmooth) * Math.min(1, dt * 16.0);
+        aiThrottleSmooth += (0 - aiThrottleSmooth) * Math.min(1, dt * 16.0);
+        aiBrakeSmooth += (0.90 - aiBrakeSmooth) * Math.min(1, dt * 16.0);
+
+        return {
+          steer: aiSteerSmooth,
+          throttle: aiThrottleSmooth,
+          brake: aiBrakeSmooth,
+          handbrake: false,
+          reversing: true,
+          gamepad: manualGamepad
+        };
+      }
 
       // Look ahead along track spline
       const lookSteps = Math.round(7 + Math.min(9, car.speed * 0.28));
@@ -2322,9 +2474,11 @@
       }
       const absCurv = Math.abs(peakCurv);
 
-      // Bias toward learned inside apex on corners, or pull strongly back to center if wide
-      let targetLat = absCurv > 0.26 ? Math.sign(peakCurv) * (2.0 + p.apexOffset * 0.5) : 0;
-      if (Math.abs(latOffset) > 3.2) targetLat = -Math.sign(latOffset) * 3.8;
+      // Target the curve tangent/apex line + learned apexOffset!
+      let targetLat = absCurv > 0.22
+        ? Math.sign(peakCurv) * clamp(Math.abs(peakCurv) * 6.5 + p.apexOffset, 1.5, 6.8)
+        : 0;
+      if (Math.abs(latOffset) > 7.8) targetLat = -Math.sign(latOffset) * 2.5;
       const targetX = lookSample.p.x + lookSample.right.x * targetLat;
       const targetZ = lookSample.p.z + lookSample.right.z * targetLat;
 
@@ -2335,70 +2489,71 @@
 
       const headingErr = Math.atan2(localRight, Math.max(2.0, localFwd));
 
-      // Learned target slip angle magnitude per sector
+      // Aggressive learned target slip angle magnitude per sector (up to 40°)
       const absSlip = Math.abs(car.slipAngleDeg);
-      const baseSlip = Math.min(28, 17 + absCurv * 14);
-      const tgtMag = clamp(baseSlip + p.slipOffset, 12, 36);
-      const targetSlipDeg = (absCurv > 0.28 && Math.abs(latOffset) < 5.5)
+      const baseSlip = Math.min(35, 22 + absCurv * 18);
+      const tgtMag = clamp(baseSlip + p.slipOffset, 16, 40);
+      const targetSlipDeg = (absCurv > 0.25 && Math.abs(latOffset) < 7.8)
         ? Math.sign(-peakCurv) * tgtMag
         : 0;
 
-      // Trigger brief Handbrake (A) pulse to initiate drift at corner entry
-      if (absCurv > 0.34 && car.speed > 13.0 && car.speed < 24.5 && absSlip < 13 && aiHbCooldown <= 0 && localFwd > 0 && Math.abs(latOffset) < 4.5) {
-        aiHbTimer = 0.17;
-        aiHbCooldown = 1.45;
+      // Punchy Handbrake (A) pulse to initiate aggressive drift at corner entry
+      if (absCurv > 0.28 && car.speed > 11.5 && car.speed < 27.0 && absSlip < 16 && aiHbCooldown <= 0 && localFwd > 0 && Math.abs(latOffset) < 6.5) {
+        aiHbTimer = 0.21;
+        aiHbCooldown = 1.25;
       }
       const handbrake = aiHbTimer > 0;
 
-      // Steering: clean path tracking on grip; heading + same-side slip regulation during drift
+      // Steering: clean path tracking on grip; heading + aggressive slip regulation during drift
       let rawSteer;
       if (absSlip < 8) {
-        rawSteer = headingErr * 1.9;
+        rawSteer = headingErr * 1.95;
       } else {
         const slipRad = (car.slipAngleDeg * Math.PI) / 180;
         const tgtRad = (targetSlipDeg * Math.PI) / 180;
         const sameSide = (car.slipAngleDeg * targetSlipDeg) >= 0;
-        rawSteer = headingErr * 1.48 + (sameSide ? (slipRad - tgtRad) * 0.52 : 0) + car.omega * 0.22;
+        rawSteer = headingErr * 1.48 + (sameSide ? (slipRad - tgtRad) * 0.56 : 0) + car.omega * 0.20;
       }
       rawSteer = clamp(rawSteer, -1, 1);
 
-      // Learned corner speed & throttle modulation
-      const desiredCornerSpeed = clamp(24.5 - absCurv * 10.5 + p.speedBias, 14.0, 28.5);
-      let targetThr = 0.88;
+      // Aggressive corner speed & power-oversteer throttle modulation
+      const desiredCornerSpeed = clamp(27.0 - absCurv * 9.5 + p.speedBias, 15.5, 31.0);
+      let targetThr = 0.92;
       let targetBrk = 0;
 
-      if (absCurv <= 0.24) {
-        targetThr = car.speed < 26 + p.speedBias * 0.5 ? 0.88 : 0.38;
+      if (absCurv <= 0.22) {
+        targetThr = car.speed < 28 + p.speedBias * 0.5 ? 0.92 : 0.45;
       } else {
         if (handbrake) {
-          targetThr = 0.10;
-        } else if (absSlip > 35 || Math.abs(latOffset) > 7.2) {
-          targetThr = 0.12;
-        } else if (car.speed > desiredCornerSpeed + 3.0) {
+          targetThr = 0.14;
+        } else if (absSlip > 42 || Math.abs(latOffset) > 7.6) {
+          targetThr = 0.14;
+        } else if (car.speed > desiredCornerSpeed + 3.5) {
           targetThr = 0.0;
-          targetBrk = 0.40;
+          targetBrk = 0.36;
         } else if (absSlip > Math.abs(targetSlipDeg) + 4) {
-          targetThr = clamp(0.24 * p.thrGain, 0.16, 0.36);
-        } else if (absSlip < Math.abs(targetSlipDeg) - 4 && car.speed > 10 && car.speed < desiredCornerSpeed) {
-          targetThr = clamp(0.76 * p.thrGain, 0.60, 0.94);
+          targetThr = clamp(0.24 * p.thrGain, 0.16, 0.38);
+        } else if (absSlip < Math.abs(targetSlipDeg) - 4 && car.speed > 10 && car.speed < desiredCornerSpeed + 1.0) {
+          targetThr = clamp(0.86 * p.thrGain, 0.68, 0.98);
         } else {
-          targetThr = clamp(0.50 * p.thrGain, 0.35, 0.68);
+          targetThr = clamp(0.58 * p.thrGain, 0.40, 0.78);
         }
-        if (car.speed < 11.2) {
-          targetThr = 0.82;
+        if (car.speed < 11.5) {
+          targetThr = 0.88;
           targetBrk = 0;
         }
       }
 
-      aiSteerSmooth += (rawSteer - aiSteerSmooth) * Math.min(1, dt * 13.0);
-      aiThrottleSmooth += (targetThr - aiThrottleSmooth) * Math.min(1, dt * 10.0);
-      aiBrakeSmooth += (targetBrk - aiBrakeSmooth) * Math.min(1, dt * 10.0);
+      aiSteerSmooth += (rawSteer - aiSteerSmooth) * Math.min(1, dt * 14.0);
+      aiThrottleSmooth += (targetThr - aiThrottleSmooth) * Math.min(1, dt * 11.0);
+      aiBrakeSmooth += (targetBrk - aiBrakeSmooth) * Math.min(1, dt * 11.0);
 
       return {
         steer: aiSteerSmooth,
         throttle: aiThrottleSmooth,
         brake: aiBrakeSmooth,
         handbrake,
+        reversing: false,
         gamepad: manualGamepad
       };
     }
@@ -2617,10 +2772,39 @@
     // 12. UI BUTTONS & TUNING DRAWER WIRING
     // =========================================================================
     const btnAuto = document.getElementById("btn-auto");
-    function toggleAutoMode() {
-      autoMode = !autoMode;
+    const tsButtons = Array.from(document.querySelectorAll(".ts-btn"));
+
+    function updateAutoButtons() {
       btnAuto.textContent = autoMode ? "Modo: Automático" : "Modo: Manual";
       btnAuto.classList.toggle("active", autoMode);
+      tsButtons.forEach(btn => {
+        const s = Number(btn.dataset.scale);
+        btn.classList.toggle("active", s === autoTimeScale);
+      });
+    }
+
+    function setTimeScale(scale) {
+      autoTimeScale = scale;
+      if (!autoMode && scale > 1) {
+        autoMode = true;
+      }
+      updateAutoButtons();
+    }
+
+    function toggleTimeScale() {
+      const order = [1, 5, 10];
+      const next = order[(order.indexOf(autoTimeScale) + 1) % order.length];
+      setTimeScale(next);
+    }
+
+    tsButtons.forEach(btn => {
+      btn.addEventListener("click", () => setTimeScale(Number(btn.dataset.scale)));
+    });
+    updateAutoButtons();
+
+    function toggleAutoMode() {
+      autoMode = !autoMode;
+      updateAutoButtons();
       if (autoMode) {
         // Ensure car isn't pointing backwards when handing over to AI
         const s = trackPoints[car.trackIdx];
@@ -2698,6 +2882,7 @@
     let physAcc = 0;
     const FIXED_DT = 1 / 120;
     let rumbleCooldown = 0;
+    let lastAutoInput = { steer: 0, throttle: 0, brake: 0, handbrake: false, reversing: false, gamepad: null };
 
     function animate(now) {
       requestAnimationFrame(animate);
@@ -2705,16 +2890,58 @@
       lastTime = now;
 
       const manualInput = readInputs(frameDt);
-      const input = autoMode ? computeAutoInputs(frameDt, manualInput.gamepad) : manualInput;
+      const timeScale = autoMode ? autoTimeScale : 1;
+      const virtualDt = frameDt * timeScale;
+      const VIRTUAL_TICK = 1 / 60;
+      const MAX_TICKS = 16; // Safe cap (~10x at 60Hz) to keep frames smooth
 
-      // Fixed-step physics substeps + online telemetry learning
-      physAcc += frameDt;
-      while (physAcc >= FIXED_DT) {
-        const prevPts = car.driftPoints;
-        stepPhysics(FIXED_DT, input);
-        recordTelemetrySample(FIXED_DT, input, prevPts, autoMode);
-        physAcc -= FIXED_DT;
+      let input = autoMode ? { ...lastAutoInput, gamepad: manualInput.gamepad } : manualInput;
+      physAcc += virtualDt;
+      let ticks = 0;
+
+      while (physAcc >= VIRTUAL_TICK && ticks < MAX_TICKS) {
+        if (autoMode) {
+          input = computeAutoInputs(VIRTUAL_TICK, manualInput.gamepad);
+          lastAutoInput = input;
+        }
+        // Two 120Hz physics substeps per 60Hz virtual tick
+        for (let sub = 0; sub < 2; sub++) {
+          const prevPts = car.driftPoints;
+          stepPhysics(FIXED_DT, input);
+          recordTelemetrySample(FIXED_DT, input, prevPts, autoMode);
+        }
+
+        // Emit continuous skid marks inside the virtual loop so 10x lines stay smooth!
+        const rv = new THREE.Vector3(Math.cos(car.yaw), 0, -Math.sin(car.yaw));
+        const fv = new THREE.Vector3(-Math.sin(car.yaw), 0, -Math.cos(car.yaw));
+        const rc = new THREE.Vector3(car.x, 0, car.z).addScaledVector(fv, -1.34);
+        const cRL = rc.clone().addScaledVector(rv, -0.94);
+        const cRR = rc.clone().addScaledVector(rv,  0.94);
+        const sInt = Math.min(1, (Math.abs(car.slipAngleDeg) - 8) / 28 + car.rearWheelspin * 0.5);
+        if ((Math.abs(car.slipAngleDeg) > 8 && car.speed > 4.5) || (car.rearWheelspin > 0.55 && input.throttle > 0.4)) {
+          const inten = Math.max(0.25, Math.min(1, sInt));
+          if (prevRL && prevRL.distanceTo(cRL) > 0.25) {
+            addSkidQuad(prevRL, cRL, rv, inten);
+            addSkidQuad(prevRR, cRR, rv, inten);
+            if (ticks === 0 && Math.random() < 0.7) {
+              spawnSmoke(cRL.x, cRL.z, car.vx, car.vz, inten);
+              spawnSmoke(cRR.x, cRR.z, car.vx, car.vz, inten);
+            }
+            prevRL = cRL;
+            prevRR = cRR;
+          } else if (!prevRL) {
+            prevRL = cRL;
+            prevRR = cRR;
+          }
+        } else {
+          prevRL = null;
+          prevRR = null;
+        }
+
+        physAcc -= VIRTUAL_TICK;
+        ticks++;
       }
+      if (ticks >= MAX_TICKS) physAcc = 0;
 
       // Update 3D Car Visual Transform
       carVisual.root.position.set(car.x, 0, car.z);
@@ -2734,57 +2961,30 @@
       const slipIntensity = Math.min(1, (Math.abs(car.slipAngleDeg) - 8) / 28 + car.rearWheelspin * 0.5);
       carVisual.rearTireHeatMat.color.setHex(slipIntensity > 0.25 ? 0xf5a623 : 0xd9f55a);
 
-      // Tire Skid Marks & Drift Smoke
-      const rightVec = new THREE.Vector3(Math.cos(car.yaw), 0, -Math.sin(car.yaw));
-      const fwdVec   = new THREE.Vector3(-Math.sin(car.yaw), 0, -Math.cos(car.yaw));
-      const rearCenter = new THREE.Vector3(car.x, 0, car.z).addScaledVector(fwdVec, -1.34);
-      const curRL = rearCenter.clone().addScaledVector(rightVec, -0.94);
-      const curRR = rearCenter.clone().addScaledVector(rightVec,  0.94);
+      const fwdVec = new THREE.Vector3(-Math.sin(car.yaw), 0, -Math.cos(car.yaw));
+      updateSmoke(frameDt * Math.min(4, timeScale));
 
-      if ((Math.abs(car.slipAngleDeg) > 8 && car.speed > 4.5) || (car.rearWheelspin > 0.55 && input.throttle > 0.4)) {
-        const intensity = Math.max(0.25, Math.min(1, slipIntensity));
-        if (prevRL && prevRL.distanceTo(curRL) > 0.25) {
-          addSkidQuad(prevRL, curRL, rightVec, intensity);
-          addSkidQuad(prevRR, curRR, rightVec, intensity);
-          if (Math.random() < 0.65) {
-            spawnSmoke(curRL.x, curRL.z, car.vx, car.vz, intensity);
-            spawnSmoke(curRR.x, curRR.z, car.vx, car.vz, intensity);
-          }
-          prevRL = curRL;
-          prevRR = curRR;
-        } else if (!prevRL) {
-          prevRL = curRL;
-          prevRR = curRR;
-        }
-      } else {
-        prevRL = null;
-        prevRR = null;
-      }
-
-      updateSmoke(frameDt);
-
-      // Update 3/4 Elevated Camera (slightly angled along velocity/track flow)
+      // Update 3/4 Elevated Camera (responsive at both 1x and 10x!)
       const cm = camModes[camModeIdx];
       const speedNorm = Math.min(1, car.speed / 35);
-      // Blend car forward and velocity vector so camera looks smoothly into the drift
       const velDirX = car.speed > 2 ? car.vx / car.speed : fwdVec.x;
       const velDirZ = car.speed > 2 ? car.vz / car.speed : fwdVec.z;
       const aimX = fwdVec.x * 0.45 + velDirX * 0.55;
       const aimZ = fwdVec.z * 0.45 + velDirZ * 0.55;
 
-      // Slight fixed world-angle bias + follow-cam creates that crisp 3/4 isometric-like view
       const desiredCamX = car.x - aimX * cm.back * 0.68 + 6.5;
       const desiredCamZ = car.z - aimZ * cm.back * 0.68 + cm.back * 0.62;
       const desiredCamY = cm.height + speedNorm * 3.5;
 
-      const camLerp = 1 - Math.exp(-frameDt * 5.2);
+      const camTime = frameDt * Math.min(5, timeScale);
+      const camLerp = 1 - Math.exp(-camTime * 5.2);
       camPosCurrent.x += (desiredCamX - camPosCurrent.x) * camLerp;
       camPosCurrent.y += (desiredCamY - camPosCurrent.y) * camLerp;
       camPosCurrent.z += (desiredCamZ - camPosCurrent.z) * camLerp;
 
       const desiredLookX = car.x + aimX * cm.lookAhead;
       const desiredLookZ = car.z + aimZ * cm.lookAhead;
-      const lookLerp = 1 - Math.exp(-frameDt * 8.0);
+      const lookLerp = 1 - Math.exp(-camTime * 8.0);
       camLookCurrent.x += (desiredLookX - camLookCurrent.x) * lookLerp;
       camLookCurrent.z += (desiredLookZ - camLookCurrent.z) * lookLerp;
       camLookCurrent.y = 0.6;
